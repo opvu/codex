@@ -9,9 +9,9 @@ use crate::color::perceptual_distance;
 use crate::terminal_palette::StdoutColorLevel;
 use crate::terminal_palette::best_color;
 use crate::terminal_palette::default_bg;
+use crate::terminal_palette::default_bg_or_fallback;
 use crate::terminal_palette::default_fg;
 use crate::terminal_palette::effective_stdout_color_level;
-use crate::terminal_palette::indexed_color;
 use crate::terminal_palette::rgb_color;
 use crate::terminal_palette::stdout_color_level;
 use ratatui::style::Color;
@@ -82,7 +82,7 @@ fn status_style_for(
 const TABLE_SEPARATOR_FG_ALPHA: f32 = 0.20;
 
 pub fn user_message_style() -> Style {
-    user_message_style_for(default_bg())
+    user_message_style_for(Some(default_bg_or_fallback()))
 }
 
 /// Blend the floating HUD slightly away from the terminal background in either theme.
@@ -101,9 +101,7 @@ pub(crate) fn shortcut_hud_style() -> Style {
 
 /// Submitted prompts use a lighter fill than the editable composer in either theme.
 pub(crate) fn history_prompt_style() -> Style {
-    let Some(background) = default_bg() else {
-        return history_prompt_fallback(effective_stdout_color_level());
-    };
+    let background = default_bg_or_fallback();
     let (foreground, alpha) = if is_light(background) {
         ((0, 0, 0), 0.02)
     } else {
@@ -114,17 +112,17 @@ pub(crate) fn history_prompt_style() -> Style {
 
 // These grays are exact entries in the xterm extended palette and have 8.4:1 contrast.
 // On terminals with only theme-defined colors, use the terminal's own foreground and background.
-fn history_prompt_fallback(level: StdoutColorLevel) -> Style {
-    match level {
-        StdoutColorLevel::TrueColor => Style::default()
-            .fg(rgb_color((238, 238, 238)))
-            .bg(rgb_color((68, 68, 68))),
-        StdoutColorLevel::Ansi256 => Style::default()
-            .fg(indexed_color(/*index*/ 255))
-            .bg(indexed_color(/*index*/ 238)),
-        StdoutColorLevel::Ansi16 | StdoutColorLevel::Unknown => Style::default(),
-    }
-}
+// fn history_prompt_fallback(level: StdoutColorLevel) -> Style {
+//     match level {
+//         StdoutColorLevel::TrueColor => Style::default()
+//             .fg(rgb_color((238, 238, 238)))
+//             .bg(rgb_color((68, 68, 68))),
+//         StdoutColorLevel::Ansi256 => Style::default()
+//             .fg(indexed_color(/*index*/ 255))
+//             .bg(indexed_color(/*index*/ 238)),
+//         StdoutColorLevel::Ansi16 | StdoutColorLevel::Unknown => Style::default(),
+//     }
+// }
 
 pub fn proposed_plan_style() -> Style {
     proposed_plan_style_for(default_bg())
@@ -380,6 +378,45 @@ pub fn proposed_plan_bg(terminal_bg: (u8, u8, u8)) -> Color {
 mod tests {
     use super::*;
     use pretty_assertions::assert_eq;
+
+    #[test]
+    fn prompt_styles_use_fixed_background_when_probe_fails() {
+        crate::terminal_palette::with_test_palette(None, || {
+            assert_eq!(
+                user_message_style(),
+                Style::default().bg(rgb_color((51, 51, 51)))
+            );
+            assert_eq!(
+                history_prompt_style(),
+                Style::default().bg(rgb_color((60, 60, 60)))
+            );
+        });
+    }
+
+    #[test]
+    fn prompt_styles_preserve_detected_background() {
+        for (background, composer, history) in [
+            ((0, 0, 0), (30, 30, 30), (40, 40, 40)),
+            ((255, 255, 255), (244, 244, 244), (249, 249, 249)),
+        ] {
+            crate::terminal_palette::with_test_palette(
+                Some(crate::terminal_palette::DefaultColors {
+                    fg: None,
+                    bg: background,
+                }),
+                || {
+                    assert_eq!(
+                        user_message_style(),
+                        Style::default().bg(rgb_color(composer))
+                    );
+                    assert_eq!(
+                        history_prompt_style(),
+                        Style::default().bg(rgb_color(history))
+                    );
+                },
+            );
+        }
+    }
 
     #[test]
     fn status_colors_preserve_light_terminal_themes() {

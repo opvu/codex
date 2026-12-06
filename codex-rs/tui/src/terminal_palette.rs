@@ -106,6 +106,13 @@ pub fn default_bg() -> Option<(u8, u8, u8)> {
     default_colors().map(|c| c.bg)
 }
 
+pub(crate) const FALLBACK_TERMINAL_BG: (u8, u8, u8) = (0x18, 0x18, 0x18);
+
+/// Returns the detected terminal background, or #181818 if unavailable.
+pub(crate) fn default_bg_or_fallback() -> (u8, u8, u8) {
+    default_bg().unwrap_or(FALLBACK_TERMINAL_BG)
+}
+
 #[cfg(any(unix, windows))]
 pub(crate) fn set_default_colors_from_startup_probe(colors: Option<DefaultColors>) {
     imp::set_default_colors_from_startup_probe(colors);
