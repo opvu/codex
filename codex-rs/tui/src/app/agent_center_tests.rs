@@ -1393,7 +1393,7 @@ async fn workspace_motion_slides_between_hidden_fullscreen_and_docked() -> Resul
     use crate::app::test_support::side_frame;
     use std::time::Duration;
 
-    let (mut app, mut events, _ops) = make_test_app_with_channels().await;
+    let (mut app, mut events, _ops) = Box::pin(make_test_app_with_channels()).await;
     let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
     enable_side_retention(&mut app)?;
     let id = ThreadId::from_u128(/*value*/ 12);
@@ -1407,7 +1407,11 @@ async fn workspace_motion_slides_between_hidden_fullscreen_and_docked() -> Resul
     // 固定时钟，用 advance() 推进动画而不实际等待；side_frame() 读取已经绘制完的终端缓冲区。
     tokio::time::pause();
     let (half, settled) = (Duration::from_millis(90), Duration::from_millis(180));
-    for (width, open_key) in [(100, KeyCode::Enter), (50, KeyCode::Right)] {
+    for (width, open_key) in [
+        (100, KeyCode::Enter),
+        (112, KeyCode::Right),
+        (50, KeyCode::Enter),
+    ] {
         let size = Size::new(width, /*height*/ 16);
         let viewport = Rect::from(size);
         let mut tui = crate::tui::test_support::make_test_tui_with_size(size)?;
@@ -1452,7 +1456,7 @@ async fn workspace_motion_slides_between_hidden_fullscreen_and_docked() -> Resul
 
         tokio::time::advance(half).await;
         side_frame(&mut app, &mut tui, size)?;
-        let dock_width = if width == 100 { 36 } else { 0 };
+        let dock_width = if width >= 100 { 36 } else { 0 };
         let middle = app
             .conversation_frame
             .command_center
@@ -1487,6 +1491,92 @@ async fn workspace_motion_slides_between_hidden_fullscreen_and_docked() -> Resul
             .await;
         side_frame(&mut app, &mut tui, size)?;
         assert_eq!(app.conversation_frame.command_center, None);
+    }
+    tokio::time::resume();
+    server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn workspace_left_opens_task_and_slides_center_off_the_right_edge() -> Result<()> {
+    use crate::app::owned_transcript::tests::attach_thread;
+    use crate::app::test_support::enable_side_retention;
+    use crate::app::test_support::side_frame;
+    use std::time::Duration;
+
+    let (mut app, mut events, _ops) = Box::pin(make_test_app_with_channels()).await;
+    let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
+    enable_side_retention(&mut app)?;
+    let id = ThreadId::from_u128(/*value*/ 23);
+    app.primary_thread_id = Some(id);
+    attach_thread(&mut app, id);
+    app.chat_widget.insert_str("Composer draft");
+    app.agents_overview.initialized.insert(server.backend_id());
+    app.agents_overview.threads.insert(
+        id,
+        Some(overview_thread(id, None, "Slide task", ThreadStatus::Idle)),
+    );
+
+    let size = Size::new(/*width*/ 100, /*height*/ 16);
+    let viewport = Rect::from(size);
+    let mut tui = crate::tui::test_support::make_test_tui_with_size(size)?;
+    tui.set_owned_screen(/*owned*/ true)?;
+    tokio::time::pause();
+    for animate in [true, false] {
+        // 先直接画出稳定的全屏起点，再切换到本轮要测的动画设置。
+        app.local_settings.tui.animations = false;
+        app.open_agents_overview(&server);
+        side_frame(&mut app, &mut tui, size)?;
+        app.local_settings.tui.animations = animate;
+
+        // 搜索时两种方向键都不能产生打开会话的事件；Esc 只退出搜索，仍由中心接管输入。
+        for key in [KeyCode::Char('/'), KeyCode::Left, KeyCode::Right] {
+            crate::boxed_future!(app.handle_workspace_key(&mut tui, &mut server, key.into())).await;
+        }
+        let searching = side_frame(&mut app, &mut tui, size)?;
+        assert!(searching.contains("Search"));
+        assert!(
+            !std::iter::from_fn(|| events.try_recv().ok()).any(|event| matches!(
+                event,
+                AppEvent::SelectAgentsOverviewThread { .. }
+                    | AppEvent::SelectAgentsOverviewThreadWithoutDock { .. }
+            ))
+        );
+        crate::boxed_future!(app.handle_workspace_key(&mut tui, &mut server, KeyCode::Esc.into()))
+            .await;
+        let before = side_frame(&mut app, &mut tui, size)?;
+        assert!(app.workspace_center_owns_input());
+        assert!(!before.contains("Composer draft"));
+
+        // 走键盘事件、选中会话事件、终端绘制三层，验证隐藏左栏不是仅在内存里改了焦点。
+        crate::boxed_future!(app.handle_workspace_key(&mut tui, &mut server, KeyCode::Left.into()))
+            .await;
+        let open = std::iter::from_fn(|| events.try_recv().ok())
+            .find(|event| matches!(event, AppEvent::SelectAgentsOverviewThreadWithoutDock { thread_id } if *thread_id == id))
+            .expect("left selects a task without its dock");
+        crate::boxed_future!(app.handle_event(&mut tui, &mut server, open)).await?;
+        assert_eq!(app.current_displayed_thread_id(), Some(id));
+        assert!(!app.agents_overview.workspace.is_open());
+        let first = side_frame(&mut app, &mut tui, size)?;
+        if animate {
+            assert_eq!(first, before);
+            tokio::time::advance(Duration::from_millis(90)).await;
+            let middle = side_frame(&mut app, &mut tui, size)?;
+            // 退出层是上帧的全屏内容平移，而不是缩窄重排；标题应精确向右移半个视口。
+            let title_col = |text: &str| text.lines().next().unwrap().find("Agent command center");
+            assert_eq!(title_col(&middle), title_col(&before).map(|col| col + 50));
+            assert!(middle.contains("Composer draft"));
+            tokio::time::advance(Duration::from_millis(180)).await;
+        } else {
+            assert!(!first.contains("Slide task"));
+            assert!(first.contains("Composer draft"));
+        }
+        let finished = side_frame(&mut app, &mut tui, size)?;
+        assert!(finished.contains("Composer draft"));
+        assert!(!finished.contains("Slide task"));
+        assert_eq!(app.conversation_area(viewport), viewport);
+        assert_eq!(app.conversation_frame.command_center, None);
+        assert_eq!(app.center_divider_area(viewport), None);
     }
     tokio::time::resume();
     server.shutdown().await?;
