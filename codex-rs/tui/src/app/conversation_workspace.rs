@@ -16,6 +16,7 @@ use crate::key_hint::KeyBinding;
 use crate::key_hint::KeyBindingListExt;
 use crate::render::renderable::Renderable;
 use crate::tui::Tui;
+use codex_protocol::ThreadId;
 use std::time::Instant;
 
 use crossterm::event::KeyCode;
@@ -24,6 +25,9 @@ use crossterm::event::KeyModifiers;
 use crossterm::event::MouseButton;
 use crossterm::event::MouseEvent;
 use crossterm::event::MouseEventKind;
+use ratatui::buffer::Buffer;
+use ratatui::buffer::CellDiffOption;
+use ratatui::buffer::CellWidth;
 use ratatui::layout::Rect;
 
 pub(super) fn dispatch_docked_key(
@@ -32,7 +36,8 @@ pub(super) fn dispatch_docked_key(
     key: KeyEvent,
     activation: Option<KeyBinding>,
 ) {
-    view.handle_task_key(key, || {
+    // 工作区允许左箭头关闭停靠。回调安装既有的重复键保护，防止按住左箭头又打开中心。
+    view.handle_task_key(key, /*supports_dock*/ true, || {
         widget.set_view_transition_key_guard(ActivationKeyGuard::for_task_action(
             activation.unwrap_or_else(|| KeyBinding::from_event(key)),
             Instant::now(),
@@ -52,6 +57,12 @@ enum Pane {
     Conversation,
 }
 
+/// 只保存中心已绘制的终端单元格；退出期间它不参与布局，也不响应输入。
+struct CenterExit {
+    cells: Buffer,
+    motion: super::pane_motion::PaneMotion,
+}
+
 #[derive(Default)]
 pub(super) struct Workspace {
     pub(super) view: Option<AgentsOverviewView>,
@@ -60,6 +71,8 @@ pub(super) struct Workspace {
     motion: super::pane_motion::PaneMotion,
     painted_width: u16,
     viewport_width: Option<u16>,
+    pending_exit: Option<(ThreadId, Option<Buffer>)>,
+    center_exit: Option<CenterExit>,
     pub(super) width: Option<u16>,
 }
 
@@ -69,6 +82,8 @@ impl Workspace {
     }
 
     pub(super) fn focus_center(&mut self) {
+        // 会话重新打开中心时，旧中心的向右退出层不应盖住新画面。
+        self.center_exit = None;
         self.focus = Some(Pane::Center);
         if let Some(view) = &self.view {
             view.follow_keyboard_selection();
@@ -97,6 +112,51 @@ pub(super) fn center_width(width: i32, total: u16) -> u16 {
 }
 
 impl App {
+    /// 在异步加载会话之前保留中心画面。没有动画或还没画出中心时，只记住要隐藏哪个会话的左栏。
+    pub(super) fn prepare_workspace_task_exit(&mut self, tui: &Tui, thread_id: ThreadId) {
+        let previous = tui.terminal.previous_buffer();
+        let cells = self
+            .conversation_frame
+            .command_center
+            .filter(|area| {
+                self.local_settings.tui.animations
+                    && !area.is_empty()
+                    && previous.area.intersection(*area) == *area
+            })
+            .map(|area| {
+                let mut cells = Buffer::empty(area);
+                for pos in area.positions() {
+                    cells[pos] = previous[pos].clone();
+                }
+                cells
+            });
+        self.agents_overview.workspace.pending_exit = Some((thread_id, cells));
+    }
+
+    /// 清理失败、取消或已经处理完的打开请求；thread_id 不匹配时保留其他会话的请求。
+    pub(super) fn discard_workspace_task_exit(&mut self, thread_id: ThreadId) {
+        self.agents_overview
+            .workspace
+            .pending_exit
+            .take_if(|(id, _)| *id == thread_id);
+    }
+
+    pub(super) fn focus_workspace_opened_task(&mut self, tui: &mut Tui, thread_id: ThreadId) {
+        let workspace = &mut self.agents_overview.workspace;
+        if let Some((_, cells)) = workspace.pending_exit.take_if(|(id, _)| *id == thread_id) {
+            // 立即关闭停靠布局，让会话用最终宽度；CenterExit 仅在绘制阶段盖在会话上。
+            workspace.focus = None;
+            workspace.painted_width = 0;
+            workspace.motion.advance_to(0.0, None);
+            workspace.center_exit = cells.map(|cells| CenterExit {
+                cells,
+                motion: Default::default(),
+            });
+        }
+        self.focus_workspace_composer(tui);
+        tui.frame_requester().schedule_frame();
+    }
+
     /// Both blank gutter cells belong to the painted outer divider. The task
     /// details separator inside the center is not a workspace resize handle.
     /// 输入是整个终端的矩形；返回可供鼠标命中的分隔线矩形，没有可拖动的分隔线则返回 `None`。
@@ -203,6 +263,75 @@ impl App {
             viewport.height,
         );
         (Some(center), Some(conversation))
+    }
+
+    /// 推进独立的退出层，返回本帧它覆盖的终端矩形。没有退出层或动画结束时返回 None。
+    pub(super) fn advance_workspace_exit(
+        &mut self,
+        viewport: Rect,
+        frames: &crate::tui::FrameRequester,
+    ) -> Option<Rect> {
+        let workspace = &mut self.agents_overview.workspace;
+        let exit = workspace.center_exit.as_mut()?;
+        let offset = if self.local_settings.tui.animations
+            && self.overlay.is_none()
+            && !self.chat_widget.has_active_view()
+            && viewport.intersection(exit.cells.area) == exit.cells.area
+        {
+            // PaneMotion 返回 0 到 1 的进度。乘视口宽度得到右移列数，沿用同一缓动和重绘频率。
+            (exit.motion.advance(/*open*/ true, Some(frames.clone())) * f64::from(viewport.width))
+                .round() as u16
+        } else {
+            viewport.width
+        };
+        if offset == viewport.width {
+            workspace.center_exit = None;
+            return None;
+        }
+        let area = exit.cells.area;
+        Some(viewport.intersection(Rect {
+            x: area.x.saturating_add(offset),
+            ..area
+        }))
+    }
+
+    pub(super) fn paint_workspace_exit(
+        &self,
+        frame: &mut crate::custom_terminal::Frame<'_>,
+        area: Rect,
+    ) {
+        let Some(exit) = &self.agents_overview.workspace.center_exit else {
+            return;
+        };
+        let viewport = frame.area();
+        let source = &exit.cells;
+        for y in area.top()..area.bottom() {
+            // 清掉被左边界切开的会话宽字符，避免残留的半个字符在浮层上方覆盖一列。
+            let mut x = viewport.left();
+            while x < area.left() {
+                let cell = &mut frame.buffer[(x, y)];
+                let next = x.saturating_add(cell.cell_width().max(1));
+                if next > area.left() {
+                    cell.set_symbol(" ").set_diff_option(CellDiffOption::None);
+                }
+                x = next;
+            }
+            for dx in 0..area.width {
+                let mut cell = source[(source.area.x + dx, y)].clone();
+                // 右边被裁掉的宽字符只保留背景，不能写到视口外或换到下一行。
+                if cell.cell_width() > area.width - dx {
+                    cell.set_symbol(" ").set_diff_option(CellDiffOption::None);
+                }
+                frame.buffer[(area.x + dx, y)] = cell;
+            }
+        }
+        // 像素图由终端单独绘制，不能依赖字符覆盖；光标也只在未被盖住时显示。
+        frame
+            .image_placements
+            .retain(|image| !area.intersects(image.area));
+        if frame.cursor_position.is_some_and(|pos| area.contains(pos)) {
+            frame.cursor_position = None;
+        }
     }
 
     pub(super) fn focus_workspace_composer(&mut self, tui: &mut Tui) {

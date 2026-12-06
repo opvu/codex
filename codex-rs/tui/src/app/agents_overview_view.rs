@@ -493,7 +493,8 @@ impl AgentsOverviewView {
         }
     }
 
-    fn activate(&mut self) {
+    // keep_dock 只决定成功打开会话后的布局；搜索、改名和加载更多仍沿用原来的处理。
+    fn activate(&mut self, keep_dock: bool) {
         if self.selected == usize::MAX && self.state().searching {
             self.load_search_matches(/*additional*/ 10);
             return;
@@ -522,10 +523,12 @@ impl AgentsOverviewView {
             .selected_row()
             .filter(|_| self.state().rename_target.is_none())
         {
-            self.app_event_tx
-                .send(AppEvent::SelectAgentsOverviewThread {
-                    thread_id: row.thread_id,
-                });
+            let thread_id = row.thread_id;
+            self.app_event_tx.send(if keep_dock {
+                AppEvent::SelectAgentsOverviewThread { thread_id }
+            } else {
+                AppEvent::SelectAgentsOverviewThreadWithoutDock { thread_id }
+            });
             if self.state().searching {
                 let mut state = self.state();
                 state.history = None;
@@ -771,12 +774,18 @@ impl BottomPaneView for AgentsOverviewView {
     }
 
     fn handle_key_event(&mut self, key: KeyEvent) {
-        self.handle_task_key(key, || {});
+        self.handle_task_key(key, /*supports_dock*/ false, || {});
     }
 }
 
 impl AgentsOverviewView {
-    pub(super) fn handle_task_key(&mut self, mut key: KeyEvent, on_reveal: impl FnOnce()) {
+    /// supports_dock 由工作区传 true，保留旧弹窗的按键行为。on_guard 安装跨视图按键保护。
+    pub(super) fn handle_task_key(
+        &mut self,
+        mut key: KeyEvent,
+        supports_dock: bool,
+        on_guard: impl FnOnce(),
+    ) {
         // Terminals encode Shift-Tab as either BackTab or Tab with the shift modifier.
         if key.code == KeyCode::BackTab {
             key.code = KeyCode::Tab;
@@ -854,7 +863,7 @@ impl AgentsOverviewView {
                 Some(action @ (ListAction::JumpTop | ListAction::JumpBottom)) => {
                     self.jump_selection(action)
                 }
-                _ if hidden => on_reveal(),
+                _ if hidden => on_guard(),
                 _ => {}
             }
             return;
@@ -976,7 +985,7 @@ impl AgentsOverviewView {
                 ListAction::MoveUp => self.move_selection(/*forward*/ false),
                 ListAction::MoveDown => self.move_selection(/*forward*/ true),
                 ListAction::JumpTop | ListAction::JumpBottom => self.jump_selection(action),
-                ListAction::Accept => self.activate(),
+                ListAction::Accept => self.activate(/*keep_dock*/ true),
                 ListAction::Cancel => {
                     if matches!(self.on_ctrl_c(), CancellationEvent::NotHandled)
                         && self.can_return_to_chat
@@ -987,7 +996,20 @@ impl AgentsOverviewView {
                 ListAction::PageUp | ListAction::PageDown => {
                     self.page_selection(action);
                 }
-                ListAction::MoveRight if !self.state().editing_metadata() => self.activate(),
+                ListAction::MoveRight if !self.state().editing_metadata() => {
+                    self.activate(/*keep_dock*/ true);
+                }
+                // ListAction 保留用户的键位映射；只接收实际的无修饰左箭头按下，不接收长按重复。
+                // editing_metadata() 包括搜索和改名；selected_row() 排除「加载更多」等非会话行。
+                ListAction::MoveLeft
+                    if supports_dock
+                        && crate::key_hint::plain(KeyCode::Left).is_press(key)
+                        && !self.state().editing_metadata()
+                        && self.selected_row().is_some() =>
+                {
+                    on_guard();
+                    self.activate(/*keep_dock*/ false);
+                }
                 ListAction::MoveLeft | ListAction::MoveRight => {}
             }
         } else if key.code == KeyCode::Backspace {

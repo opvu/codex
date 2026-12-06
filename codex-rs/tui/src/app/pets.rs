@@ -10,7 +10,12 @@ impl App {
         rendered_area: Rect,
     ) -> Result<()> {
         if self.chat_widget.ambient_pet_image_enabled() {
-            let ambient_pet_area = self.conversation_area(screen_size.into());
+            // 终端独立绘制的图层无法被字符遮住。退出层存在时先清除宠物，滑完后自动恢复。
+            let ambient_pet_area = if self.conversation_frame.command_center_exit.is_some() {
+                Rect::default()
+            } else {
+                self.conversation_area(screen_size.into())
+            };
             let request = self.chat_widget.ambient_pet_draw(
                 ambient_pet_area,
                 rendered_area.bottom(),

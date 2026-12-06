@@ -22,7 +22,7 @@ impl AgentsOverviewView {
                     let online = state.connection_notice.is_none() && !state.creating_worktree;
                     drop(state);
                     if online {
-                        self.activate();
+                        self.activate(/*keep_dock*/ true);
                     }
                     return true;
                 }

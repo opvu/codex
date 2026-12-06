@@ -2043,7 +2043,7 @@ impl App {
                 .hidden_threads
                 .remove(&target_session.thread_id);
             if self.agents_overview.workspace.is_open() {
-                self.focus_workspace_composer(tui);
+                self.focus_workspace_opened_task(tui, target_session.thread_id);
             }
             self.repaint_agents_overview();
             tui.frame_requester().schedule_frame();
@@ -2311,7 +2311,8 @@ impl App {
                         .add_info_message(notice.to_string(), /*hint*/ None);
                 }
                 if self.agents_overview.workspace.is_open() {
-                    self.focus_workspace_composer(tui);
+                    // 本地和跨后端的恢复共用这里。仅目标会话匹配时才应用左箭头的退出动画。
+                    self.focus_workspace_opened_task(tui, resumed_thread_id);
                     self.repaint_agents_overview();
                 }
                 self.backfill_loaded_subagent_threads(app_server).await;

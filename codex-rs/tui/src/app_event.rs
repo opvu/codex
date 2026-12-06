@@ -420,6 +420,10 @@ pub(crate) enum AppEvent {
     SelectAgentsOverviewThread {
         thread_id: ThreadId,
     },
+    /// 打开选中的会话，成功后关闭左侧 Command Center，而不是将其停靠。
+    SelectAgentsOverviewThreadWithoutDock {
+        thread_id: ThreadId,
+    },
     /// Refresh the resumed task's agent list after its transcript replay reaches the screen.
     BackfillResumedSubagents {
         thread_id: ThreadId,

@@ -953,6 +953,17 @@ impl App {
             return Ok(AppRunControl::Continue);
         }
         self.observe_pointer(tui, &event);
+        if let TuiEvent::Mouse(mouse) = &event
+            && self
+                .conversation_frame
+                .command_center_exit
+                .is_some_and(|area| area.contains((mouse.column, mouse.row).into()))
+            && self.overlay.is_none()
+            && !self.chat_widget.has_active_view()
+        {
+            // 尚未露出的会话和侧栏不能通过退出画面被点击。
+            return Ok(AppRunControl::Continue);
+        }
         if Box::pin(sidebar_close::handle(self, tui, app_server, &event)).await {
             return Ok(AppRunControl::Continue);
         }
@@ -1516,11 +1527,15 @@ impl App {
         if draws_history {
             let frozen = self.chat_widget.is_external_writer_view();
             let visible = self.current_displayed_thread_id().filter(|&id| {
+                let conversation = self.conversation_area(screen_size.into());
                 tui.is_terminal_focused()
                     // 进入全屏中心时，会话即使在过渡帧里还露出一部分，也已不再接收输入或计为已读。
                     && !self.workspace_center_owns_input()
                     && !self.conversation_frame.panel_covers_transcript()
-                    && !self.conversation_area(screen_size.into()).is_empty()
+                    && !conversation.is_empty()
+                    && !self.conversation_frame.command_center_exit.is_some_and(|exit| {
+                        exit.intersection(conversation) == conversation
+                    })
                     && matches!(self.overlay, None | Some(Overlay::Transcript(_)))
                     && self.chat_widget.no_modal_or_popup_active()
                     && self.initial_history_replay_buffer.is_none()

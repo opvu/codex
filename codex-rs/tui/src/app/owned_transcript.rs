@@ -43,6 +43,8 @@ use ratatui::widgets::Widget;
 pub(super) struct ConversationFrame {
     inset: Option<Rect>,
     pub(super) command_center: Option<Rect>,
+    /// 退出动画仍遮住的范围；不会占用会话布局，只作绘制和命中屏蔽。
+    pub(super) command_center_exit: Option<Rect>,
     pub(super) sidebar: Option<sidebar::SidebarLayout>,
     pub(super) chat_strip: Option<Rect>,
     pub(super) restore_header: Option<Rect>,
@@ -320,6 +322,13 @@ impl App {
             (None, Some(viewport))
         };
         self.conversation_frame.command_center = center;
+        // 外层对话框已分配会话区域时不覆盖它。退出层的矩形只给绘制、鼠标和已读判断使用。
+        let center_exit = if caller_inset.is_none() {
+            self.advance_workspace_exit(viewport, &frames)
+        } else {
+            None
+        };
+        self.conversation_frame.command_center_exit = center_exit;
         let content = available.unwrap_or_default();
         let layout = available.and_then(|area| sidebar::paint_layout(self, tui, area));
         let displayed = self.current_displayed_thread_id();
@@ -455,8 +464,10 @@ impl App {
             hud.viewport = caller_inset;
         }
         prepared.floating_shortcuts = hud.is_some();
-        let virtual_pet =
-            preserve_pet && tui.terminal.virtual_image_base.is_some() && hud.is_none();
+        let virtual_pet = preserve_pet
+            && tui.terminal.virtual_image_base.is_some()
+            && hud.is_none()
+            && center_exit.is_none();
         let mut painted = PaintedConversation::default();
         self.chat_widget.begin_steer_hint_draw();
         tui.draw_with_shortcut_hud(screen_size.height, hud, |frame| {
@@ -806,6 +817,10 @@ impl App {
             } else if center_focused {
                 // 展开首帧还没有中心矩形，但输入已经移交；不要留下会话光标。
                 frame.cursor_position = None;
+            }
+            if let Some(area) = center_exit {
+                // 会话及右侧栏已按最终尺寸画完，现在才覆盖正在向右滑出的中心画面。
+                self.paint_workspace_exit(frame, area);
             }
             self.paint_centered_dialog(frame);
             if virtual_pet

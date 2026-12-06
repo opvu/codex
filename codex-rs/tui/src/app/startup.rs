@@ -1770,6 +1770,8 @@ See the Codex keymap documentation for supported actions and examples."
                         if let AppEvent::ResumeBackendSession(target) = event {
                             let thread_id = target.thread_id;
                             let result = app.resume_backend_session(tui, &mut backends, target).await;
+                            // 已成功的请求会在会话激活时被消费；剩下的是失败或被取消的请求。
+                            app.discard_workspace_task_exit(thread_id);
                             if app.finish_docked_task_opening(tui, thread_id)
                                 && app.chat_widget.has_active_modal()
                                 && let Err(err) = app.render_startup_frame(tui, &app_event_rx)

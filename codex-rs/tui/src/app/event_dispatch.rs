@@ -3584,8 +3584,14 @@ impl App {
                 return Box::pin(thread_links::open_thread_link(self, tui, app_server, thread_id)).await;
             }
             AppEvent::SelectAgentsOverviewThread { thread_id }
+            | AppEvent::SelectAgentsOverviewThreadWithoutDock { thread_id }
                 if self.agents_overview.pending_archives.contains_key(&thread_id) => {}
-            AppEvent::SelectAgentsOverviewThread { thread_id } => {
+            AppEvent::SelectAgentsOverviewThread { thread_id }
+            | AppEvent::SelectAgentsOverviewThreadWithoutDock { thread_id } => {
+                if matches!(event, AppEvent::SelectAgentsOverviewThreadWithoutDock { .. }) {
+                    // 先保存退出动画的起始画面，再走和 Enter 相同的异步会话打开流程。
+                    self.prepare_workspace_task_exit(tui, thread_id);
+                }
                 match crate::boxed_future!(self.select_agents_overview_thread(tui, app_server, thread_id)).await? {
                     AppRunControl::Continue
                         if self.primary_thread_id.is_none()
@@ -3595,7 +3601,7 @@ impl App {
                     AppRunControl::Continue
                         if self.agents_overview.workspace.is_open()
                             && self.current_displayed_thread_id() == Some(thread_id) => {
-                        self.focus_workspace_composer(tui);
+                        self.focus_workspace_opened_task(tui, thread_id);
                         self.repaint_agents_overview();
                     }
                     AppRunControl::Continue => {}

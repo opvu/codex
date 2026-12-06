@@ -236,7 +236,7 @@ impl AgentsOverviewView {
             self.selected = index;
             self.state().show_more_selected = index == usize::MAX;
             if self.state().connection_notice.is_none() {
-                self.activate();
+                self.activate(/*keep_dock*/ true);
             }
         }
     }

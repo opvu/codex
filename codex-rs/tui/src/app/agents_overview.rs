@@ -740,6 +740,7 @@ impl App {
                 .and_then(Option::as_ref)
                 .or_else(|| self.agents_overview.search_matches.get(&thread_id))
             else {
+                self.discard_workspace_task_exit(thread_id);
                 self.add_agents_overview_error(format!(
                     "Agent session {thread_id} is unavailable. Refresh Command Center and try again."
                 ));
@@ -752,7 +753,11 @@ impl App {
                 cwd: Some(thread.cwd.to_path_buf()),
                 history_mode: Some(thread.history_mode),
             };
-            self.paint_docked_task_opening(tui, thread_id)?;
+            if let Err(error) = self.paint_docked_task_opening(tui, thread_id) {
+                self.discard_workspace_task_exit(thread_id);
+                return Err(error);
+            }
+            // 跨后端打开在事件循环里继续执行；暂时保留退出请求，等确认打开结果后处理。
             self.app_event_tx
                 .send(AppEvent::ResumeBackendSession(target));
             return Ok(AppRunControl::Continue);
@@ -762,6 +767,12 @@ impl App {
         ))
         .await;
         self.finish_docked_task_opening(tui, thread_id);
+        // Continue 也可能表示被后端拒绝；只有实际显示目标会话才保留左栏退出请求。
+        if !matches!(&result, Ok(AppRunControl::Continue))
+            || self.current_displayed_thread_id() != Some(thread_id)
+        {
+            self.discard_workspace_task_exit(thread_id);
+        }
         result
     }
 
