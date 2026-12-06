@@ -18,11 +18,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use codex_app_server_client::AppServerRequestHandle;
+use codex_app_server_client::TypedRequestError;
 use codex_app_server_protocol::ClientRequest;
 use codex_app_server_protocol::CommandExecParams;
 use codex_app_server_protocol::CommandExecResponse;
 use codex_app_server_protocol::RequestId;
+use codex_utils_pty::DEFAULT_OUTPUT_BYTES_CAP;
 use uuid::Uuid;
+
+use crate::app_server_session::JSONRPC_INVALID_REQUEST;
 
 /// Shared handle for running workspace commands from TUI components.
 pub(crate) type WorkspaceCommandRunner = Arc<dyn WorkspaceCommandExecutor>;
@@ -175,29 +179,57 @@ impl WorkspaceCommandExecutor for AppServerWorkspaceCommandRunner {
             } else {
                 Some(command.env)
             };
-            let response: CommandExecResponse = self
-                .request_handle
-                .request_typed(ClientRequest::OneOffCommandExec {
-                    request_id: RequestId::String(format!("workspace-command-{}", Uuid::new_v4())),
-                    params: CommandExecParams {
-                        command: command.argv,
-                        process_id: None,
-                        tty: false,
-                        stream_stdin: false,
-                        stream_stdout_stderr: false,
-                        output_bytes_cap: None,
-                        disable_output_cap: command.disable_output_cap,
-                        disable_timeout: false,
-                        timeout_ms: Some(timeout_ms),
-                        cwd: Some(command.cwd),
-                        env,
-                        size: None,
-                        sandbox_policy: None,
-                        permission_profile: None,
-                    },
-                })
-                .await
-                .map_err(|err| WorkspaceCommandError::new(err.to_string()))?;
+            let mut params = CommandExecParams {
+                command: command.argv,
+                process_id: None,
+                tty: false,
+                stream_stdin: false,
+                stream_stdout_stderr: false,
+                output_bytes_cap: None,
+                disable_output_cap: command.disable_output_cap,
+                disable_timeout: false,
+                timeout_ms: Some(timeout_ms),
+                cwd: Some(command.cwd),
+                env,
+                size: None,
+                sandbox_policy: None,
+                permission_profile: None,
+            };
+            let response: CommandExecResponse = loop {
+                let result = self
+                    .request_handle
+                    .request_typed(ClientRequest::OneOffCommandExec {
+                        request_id: RequestId::String(format!(
+                            "workspace-command-{}",
+                            Uuid::new_v4()
+                        )),
+                        params: params.clone(),
+                    })
+                    .await;
+                match result {
+                    Err(TypedRequestError::Server { source, .. })
+                        if params.disable_output_cap
+                            && source.code == JSONRPC_INVALID_REQUEST
+                            && source.message
+                                == "custom outputBytesCap is not supported with windows sandbox" =>
+                    {
+                        // Legacy Windows sandbox servers reject this before starting the command.
+                        params.disable_output_cap = false;
+                    }
+                    result => {
+                        break result.map_err(|err| WorkspaceCommandError::new(err.to_string()))?;
+                    }
+                }
+            };
+            if command.disable_output_cap
+                && !params.disable_output_cap
+                && (response.stdout.len() >= DEFAULT_OUTPUT_BYTES_CAP
+                    || response.stderr.len() >= DEFAULT_OUTPUT_BYTES_CAP)
+            {
+                return Err(WorkspaceCommandError::new(format!(
+                    "command output reached the Windows sandbox capture limit ({DEFAULT_OUTPUT_BYTES_CAP} bytes per stream)"
+                )));
+            }
 
             Ok(WorkspaceCommandOutput {
                 exit_code: response.exit_code,
@@ -207,3 +239,7 @@ impl WorkspaceCommandExecutor for AppServerWorkspaceCommandRunner {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "workspace_command_tests.rs"]
+mod tests;
