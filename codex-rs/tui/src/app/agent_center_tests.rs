@@ -1387,6 +1387,113 @@ async fn live_center_show_more_navigation_search_and_loading() {
 }
 
 #[tokio::test]
+async fn workspace_motion_slides_between_hidden_fullscreen_and_docked() -> Result<()> {
+    use crate::app::owned_transcript::tests::attach_thread;
+    use crate::app::test_support::enable_side_retention;
+    use crate::app::test_support::side_frame;
+    use std::time::Duration;
+
+    let (mut app, mut events, _ops) = make_test_app_with_channels().await;
+    let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
+    enable_side_retention(&mut app)?;
+    let id = ThreadId::from_u128(/*value*/ 12);
+    attach_thread(&mut app, id);
+    app.agents_overview.initialized.insert(server.backend_id());
+    app.agents_overview.threads.insert(
+        id,
+        Some(overview_thread(id, None, "Motion task", ThreadStatus::Idle)),
+    );
+
+    // 固定时钟，用 advance() 推进动画而不实际等待；side_frame() 读取已经绘制完的终端缓冲区。
+    tokio::time::pause();
+    let (half, settled) = (Duration::from_millis(90), Duration::from_millis(180));
+    for (width, open_key) in [(100, KeyCode::Enter), (50, KeyCode::Right)] {
+        let size = Size::new(width, /*height*/ 16);
+        let viewport = Rect::from(size);
+        let mut tui = crate::tui::test_support::make_test_tui_with_size(size)?;
+        tui.set_owned_screen(/*owned*/ true)?;
+        app.local_settings.tui.animations = true;
+        side_frame(&mut app, &mut tui, size)?;
+
+        // OpenAgentsOverview 是空输入框收到左箭头后发出的事件；处理它会立即交出键盘焦点。
+        crate::boxed_future!(app.handle_event(&mut tui, &mut server, AppEvent::OpenAgentsOverview))
+            .await?;
+        assert!(app.workspace_center_owns_input());
+        let first = side_frame(&mut app, &mut tui, size)?;
+        assert_eq!(app.conversation_frame.command_center, None);
+        assert!(!first.contains("Motion task"));
+
+        tokio::time::advance(half).await;
+        let middle = side_frame(&mut app, &mut tui, size)?;
+        let center = app
+            .conversation_frame
+            .command_center
+            .expect("animated center");
+        assert_eq!(center, Rect::new(0, 0, width / 2, size.height));
+        assert!(!app.conversation_area(viewport).is_empty());
+        assert!(middle.contains("Motion task"));
+
+        tokio::time::advance(settled).await;
+        let full = side_frame(&mut app, &mut tui, size)?;
+        assert_eq!(app.conversation_frame.command_center, Some(viewport));
+        assert!(app.conversation_area(viewport).is_empty());
+        assert!(full.contains("Motion task"));
+
+        // 按键先生成选择会话事件，再由 handle_event() 进入已经加载的会话，避免后端等待干扰帧时序。
+        crate::boxed_future!(app.handle_workspace_key(&mut tui, &mut server, open_key.into()))
+            .await;
+        let selected = std::iter::from_fn(|| events.try_recv().ok())
+            .find(|event| matches!(event, AppEvent::SelectAgentsOverviewThread { thread_id } if *thread_id == id))
+            .expect("select the current task");
+        crate::boxed_future!(app.handle_event(&mut tui, &mut server, selected)).await?;
+        assert!(!app.workspace_center_owns_input());
+        side_frame(&mut app, &mut tui, size)?;
+        assert_eq!(app.conversation_frame.command_center, Some(viewport));
+
+        tokio::time::advance(half).await;
+        side_frame(&mut app, &mut tui, size)?;
+        let dock_width = if width == 100 { 36 } else { 0 };
+        let middle = app
+            .conversation_frame
+            .command_center
+            .expect("shrinking center");
+        assert_eq!(middle.width, (width + dock_width) / 2);
+        assert!(app.center_divider_area(viewport).is_none());
+
+        // 动画途中重新聚焦，首帧应从刚画出的宽度反向展开，不能跳到停靠宽度或全屏。
+        app.agents_overview.workspace.focus_center();
+        side_frame(&mut app, &mut tui, size)?;
+        assert_eq!(app.conversation_frame.command_center, Some(middle));
+        tokio::time::advance(settled).await;
+        side_frame(&mut app, &mut tui, size)?;
+        assert_eq!(app.conversation_frame.command_center, Some(viewport));
+
+        app.focus_workspace_composer(&mut tui);
+        side_frame(&mut app, &mut tui, size)?;
+        tokio::time::advance(settled).await;
+        side_frame(&mut app, &mut tui, size)?;
+        assert_eq!(
+            app.conversation_frame.command_center,
+            (dock_width > 0).then_some(Rect::new(0, 0, dock_width, size.height))
+        );
+        assert_eq!(app.center_divider_area(viewport).is_some(), dock_width > 0);
+
+        // 关闭动画后，每次只画一帧就应到达目标。Esc 关闭工作区，为下一种终端宽度重置状态。
+        app.local_settings.tui.animations = false;
+        app.agents_overview.workspace.focus_center();
+        side_frame(&mut app, &mut tui, size)?;
+        assert_eq!(app.conversation_frame.command_center, Some(viewport));
+        crate::boxed_future!(app.handle_workspace_key(&mut tui, &mut server, KeyCode::Esc.into()))
+            .await;
+        side_frame(&mut app, &mut tui, size)?;
+        assert_eq!(app.conversation_frame.command_center, None);
+    }
+    tokio::time::resume();
+    server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn workspace_navigation_preserves_the_draft_and_reading_position() -> Result<()> {
     use crate::app::owned_transcript::tests::attach_thread;
     use crate::app::owned_transcript::tests::buffer_text;
