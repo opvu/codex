@@ -416,6 +416,7 @@ use crate::render::Insets;
 use crate::render::RectExt;
 use crate::render::renderable::Renderable;
 use crate::slash_command::SlashCommand;
+use crate::style::history_prompt_style;
 use crate::style::user_message_style;
 use codex_protocol::ThreadId;
 use codex_protocol::user_input::ByteRange;
@@ -4899,7 +4900,12 @@ impl ChatComposer {
             selection.register(status.intersection(buf.area), changed);
             selection.register(footer_rect.intersection(buf.area), changed);
         }
-        let style = user_message_style();
+        let mut style = user_message_style();
+        if style.bg.is_none() {
+            let fallback = history_prompt_style();
+            style.bg = fallback.bg;
+            style.fg = fallback.fg;
+        }
         Block::default().style(style).render(composer_rect, buf);
         if let Some(previews) = options.image_previews {
             previews.render(
@@ -5163,6 +5169,23 @@ mod tests {
                 crate::terminal_palette::rgb_color((244, 244, 244))
             );
             insta::assert_snapshot!("light_terminal_palette_composer", format!("{buffer:?}"));
+        });
+    }
+
+    #[test]
+    fn composer_without_terminal_palette_uses_history_prompt_colors() {
+        crate::terminal_palette::with_test_default_colors(/*colors*/ None, || {
+            let (mut composer, _rx) = new_test_composer();
+            composer.draft.textarea.insert_str("hello");
+            let area = Rect::new(0, 0, 48, 6);
+            let mut buffer = Buffer::empty(area);
+            composer.render(area, &mut buffer);
+
+            let input_cell = &buffer[(2, 1)];
+            assert_eq!(input_cell.symbol(), "h");
+            let actual = input_cell.style();
+            let expected = history_prompt_style();
+            assert_eq!((actual.fg, actual.bg), (expected.fg, expected.bg));
         });
     }
 
