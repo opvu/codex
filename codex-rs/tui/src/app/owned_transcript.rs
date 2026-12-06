@@ -308,12 +308,23 @@ impl App {
             pane.sync_agent_rows(&self.agent_navigation);
         }
         let viewport: Rect = screen_size.into();
+        // workspace_center_owns_input() 返回布尔值：焦点在 Command Center，且没有覆盖层或聊天弹窗
+        // 接管输入时才返回 true。先在可变借用 workspace 之前取值，因为这个方法需要读取 self。
+        // 本帧复用这个值：true 时跳过停靠动画，并在没有其他交互阻挡时启用中心的底栏提示、停用会话提示。
+        let center_focused = self.workspace_center_owns_input();
         let workspace = &mut self.agents_overview.workspace;
+        // PaneMotion::advance(open, frames) 推进侧栏动画，返回 0（关闭）到 1（展开）的宽度比例。
+        // is_open() 只表示工作区没关，不表示焦点在左栏。then(|| frames.clone()) 只在允许滑动
+        // 时返回帧请求器，让动画自行请求后续重绘。全屏时传 None，让进度直接到 1，首帧就绘制中心。
+        // 回到会话继续复用已有停靠状态和宽度，不需要另存一份全屏前的状态。
         let fraction = workspace.motion.advance(
             workspace.is_open(),
-            (self.local_settings.tui.animations && viewport.width >= 86).then(|| frames.clone()),
+            (self.local_settings.tui.animations && viewport.width >= 86 && !center_focused)
+                .then(|| frames.clone()),
         );
         workspace.fraction = Some(fraction);
+        // workspace_areas() 用 None 表示不显示对应面板；available 为 None 时，会话获得空 Rect，
+        // and_then() 也不会再给会话右侧布局子面板。外部调用者已分配区域时，不在这里重复分栏。
         let (center, available) = if caller_inset.is_none() && fraction > 0.0 {
             self.workspace_areas(viewport)
         } else {
@@ -398,7 +409,6 @@ impl App {
         });
         let mut sidebar_targets = Vec::new();
         let sidebar_parent = self.sidebar_parent();
-        let center_focused = self.workspace_center_owns_input();
         let panel = self
             .conversation_frame
             .panel_area()

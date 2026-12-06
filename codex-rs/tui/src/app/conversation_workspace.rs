@@ -100,9 +100,13 @@ pub(super) fn center_width(width: i32, total: u16) -> u16 {
 impl App {
     /// Both blank gutter cells belong to the painted outer divider. The task
     /// details separator inside the center is not a workspace resize handle.
+    /// 输入是整个终端的矩形；返回可供鼠标命中的分隔线矩形，没有可拖动的分隔线则返回 `None`。
     pub(super) fn center_divider_area(&self, viewport: Rect) -> Option<Rect> {
         let workspace = &self.agents_overview.workspace;
-        if !workspace.is_open()
+        // focus 为 Some(Conversation) 表示中心已打开但光标焦点在会话；None 表示中心关闭。
+        // 有覆盖层、聊天视图中的弹窗、宽度不足，或动画进度未到 1 时，都不允许拖动。
+        // 先查焦点，可避免中心已切到全屏、下一帧尚未画出时仍命中旧分隔线。
+        if workspace.focus != Some(Pane::Conversation)
             || self.overlay.is_some()
             || self.chat_widget.has_active_view()
             || viewport.width < MIN_SPLIT_WIDTH
@@ -110,14 +114,18 @@ impl App {
         {
             return None;
         }
+        // command_center 记录上一帧实际绘制的位置；`?` 在没有绘制中心时直接返回 None。
         let center = self.conversation_frame.command_center?;
         // Between input and paint, only a captured drag may be ahead of the painted center.
+        // right() 取矩形右边界，saturating_add() 防止加法溢出。确认留得下分隔线，且布局与画面一致。
+        // 布尔值的 then(|| ...) 只在条件成立时构造分隔线矩形；已捕获的拖动允许布局暂时领先画面。
         (center.right().saturating_add(GUTTER_WIDTH) <= viewport.right()
             && (self.divider_drag.is_some() || self.workspace_areas(viewport).0 == Some(center)))
         .then(|| Rect::new(center.right(), center.y, GUTTER_WIDTH, center.height))
     }
 
     pub(super) fn workspace_center_owns_input(&self) -> bool {
+        // 判断中心是否实际接管输入，不只看保存的焦点。覆盖层或聊天弹窗存在时，输入优先交给它们。
         self.agents_overview.workspace.focus == Some(Pane::Center)
             && self.overlay.is_none()
             && !self.chat_widget.has_active_view()
@@ -138,13 +146,24 @@ impl App {
     }
 
     pub(super) fn workspace_areas(&self, viewport: Rect) -> (Option<Rect>, Option<Rect>) {
-        if viewport.width >= MIN_SPLIT_WIDTH {
+        // 返回值分别是 Command Center 和会话的绘制区域。先看输入焦点：
+        // 聚焦时把整个视口交给 Command Center，不给会话分配区域，也不修改保存的侧栏宽度。
+        if self.workspace_center_owns_input() {
+            (Some(viewport), None)
+        } else if viewport.width >= MIN_SPLIT_WIDTH {
+            // 失焦后仍按原宽度门槛停靠（36 列左栏 + 2 列分隔间距 + 48 列会话）。
+            // and_then() 在有拖动时调用 center_preview()，仅当前视口的左栏有效预览才返回 Some。
+            // or() 在没有预览宽度时取上次保存的宽度，unwrap_or() 再兜底为默认的 36 列。
             let preferred = self
                 .divider_drag
                 .and_then(|drag| drag.center_preview(viewport))
                 .or(self.agents_overview.workspace.width)
                 .unwrap_or(CENTER_WIDTH);
+            // center_width() 把左栏限制在可用宽度内，为分隔线和会话留空间。
             let width = center_width(i32::from(preferred), viewport.width);
+            // Layout::horizontal().areas() 将视口切成左栏、分隔间距、会话三个 Rect。
+            // Length 指定列数，Min 保证会话最小宽度；左栏用动画进度缩放后四舍五入到整列。
+            // `_` 是不需要单独返回的分隔区，它的大小仍会占用布局空间。
             let [center, _, conversation] = Layout::horizontal([
                 Constraint::Length(
                     (f64::from(width) * self.agents_overview.workspace.fraction.unwrap_or(1.0))
@@ -155,9 +174,8 @@ impl App {
             ])
             .areas(viewport);
             (Some(center), Some(conversation))
-        } else if self.workspace_center_owns_input() {
-            (Some(viewport), None)
         } else {
+            // 窄屏放不下两栏，焦点回到会话时只显示会话。
             (None, Some(viewport))
         }
     }
@@ -316,22 +334,10 @@ impl App {
             }
             return true;
         }
-        if conversation.is_some_and(|rect| rect.contains(point)) {
-            if center_was_focused && pressed {
-                if !self
-                    .agents_overview
-                    .workspace
-                    .view
-                    .as_ref()
-                    .is_some_and(|view| view.can_return_to_chat)
-                {
-                    return true;
-                }
-                self.focus_workspace_composer(tui);
-            }
-            return false;
-        }
-        true
+        // is_some_and() 在有会话矩形时用 contains(point) 做命中检测，没有矩形时返回 false。
+        // 取反后，命中会话返回 false，表示本处理器没有消费事件，交给会话继续处理；
+        // 命中分隔间隙或没有可见会话时返回 true，避免点击穿透到隐藏的会话。
+        !conversation.is_some_and(|rect| rect.contains(point))
     }
 
     pub(super) fn paint_command_center(
@@ -342,6 +348,8 @@ impl App {
         frames: &crate::tui::FrameRequester,
         hint_focus: crate::footer_hint::HintFocus,
     ) {
+        // 单独检查绘制时的输入归属：只有中心实际接管输入时才清除会话光标；
+        // 若仍有会话区域，这个值也用于标记停靠的中心是否聚焦。
         let center_focused = self.workspace_center_owns_input();
         frame
             .image_placements

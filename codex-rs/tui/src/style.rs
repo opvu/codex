@@ -85,6 +85,9 @@ fn status_style_for(
 const TABLE_SEPARATOR_FG_ALPHA: f32 = 0.20;
 
 pub fn user_message_style() -> Style {
+    // Composer 从这里取 Ratatui 的 Style。default_bg_or_fallback() 一定给出 RGB；
+    // Some(rgb) 只是把元组包装成 user_message_style_for() 接收的 Option，不是在做第二次回退。
+    // 这个样式函数从底色算出填充色，只设置背景，不改变输入框原有的混色比例。
     user_message_style_for(Some(default_bg_or_fallback()))
 }
 
@@ -104,12 +107,19 @@ pub(crate) fn shortcut_hud_style() -> Style {
 
 /// Submitted prompts use a lighter fill than the editable composer in either theme.
 pub(crate) fn history_prompt_style() -> Style {
+    // 历史消息和输入框共用终端底色，但保留各自的混色比例。
+    // 探测失败时只替换混色用的底色，不再为历史消息单独写死一对前景色和背景色。
     let background = default_bg_or_fallback();
+    // is_light() 判断 RGB 的加权亮度是否大于 128。浅底混入 2% 黑色，深底混入 16% 白色。
+    // 这里的 foreground 是混入的颜色，不是消息文字的前景色；alpha 是混入的比例。
     let (foreground, alpha) = if is_light(background) {
         ((0, 0, 0), 0.02)
     } else {
         ((255, 255, 255), 0.16)
     };
+    // blend() 对 RGB 每个分量做「混入色 * alpha + 底色 * (1 - alpha)」，并截断为 u8。
+    // best_color() 再把目标 RGB 转为终端能使用的颜色。Style::default() 不预设颜色，
+    // .bg() 只给背景赋值，不给消息文字指定前景色。
     Style::default().bg(best_color(blend(foreground, background, alpha)))
 }
 
@@ -315,6 +325,8 @@ pub(crate) fn footer_hint_label_style() -> Style {
 }
 
 /// Returns the style for a user-authored message using the provided terminal background.
+/// `Some(bg)` 会把终端底色交给 `user_message_bg()` 计算填充色；`None` 则不设置背景样式。
+/// 输入框现在总是传入 `Some`，但这里仍保留接收 `None` 的原有接口。
 pub fn user_message_style_for(terminal_bg: Option<(u8, u8, u8)>) -> Style {
     match terminal_bg {
         Some(bg) => Style::default().bg(user_message_bg(bg)),
@@ -361,14 +373,18 @@ fn table_separator_style_for(
 
 #[allow(clippy::disallowed_methods)]
 pub fn user_message_bg(terminal_bg: (u8, u8, u8)) -> Color {
+    // user_message_bg_rgb() 只计算目标 RGB；best_color() 再按当前色深转换为可渲染的 Color。
     best_color(user_message_bg_rgb(terminal_bg))
 }
 
 pub(crate) fn user_message_bg_rgb(terminal_bg: (u8, u8, u8)) -> (u8, u8, u8) {
+    // 输入框直接在终端底色上混色，因此待调整的底色和用于判断亮度的颜色是同一个值。
     shade_rgb(terminal_bg, terminal_bg)
 }
 
 fn shade_rgb(surface: (u8, u8, u8), terminal_bg: (u8, u8, u8)) -> (u8, u8, u8) {
+    // surface 是要调整的颜色，terminal_bg 只用来决定往亮处还是暗处调。
+    // 浅色终端混入 4% 黑色，深色终端混入 12% 白色；blend() 返回混合后的三个 RGB 分量。
     let (top, alpha) = if is_light(terminal_bg) {
         ((0, 0, 0), 0.04)
     } else {

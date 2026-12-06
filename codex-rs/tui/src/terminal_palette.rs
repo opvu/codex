@@ -14,6 +14,8 @@ pub fn indexed_color(index: u8) -> Color {
 }
 
 /// Returns the closest color to the target color that the terminal can display.
+/// 输入是混色后得到的目标 RGB，输出是 Ratatui 可渲染的 `Color`。
+/// `effective_stdout_color_level()` 获取当前终端色深；它和是否探测到背景色是两回事。
 pub fn best_color(target: (u8, u8, u8)) -> Color {
     best_color_for_color_level(target, effective_stdout_color_level())
 }
@@ -35,6 +37,8 @@ pub(crate) fn effective_stdout_color_level() -> StdoutColorLevel {
 
 fn best_color_for_color_level(target: (u8, u8, u8), color_level: StdoutColorLevel) -> Color {
     match color_level {
+        // 真彩色直接使用 RGB；ANSI 256 在不随终端主题变化的 xterm 扩展色里选最接近的一项。
+        // 16 色或色深未知时返回 Color::Reset，让终端用默认色，而不是从 16 色中猜一个。
         StdoutColorLevel::TrueColor => rgb_color(target),
         StdoutColorLevel::Ansi256 => xterm_fixed_colors()
             .min_by(|(_, a), (_, b)| {
@@ -103,13 +107,18 @@ pub fn default_fg() -> Option<(u8, u8, u8)> {
 }
 
 pub fn default_bg() -> Option<(u8, u8, u8)> {
+    // default_colors() 返回可选的调色板；Option::map 只在 Some 时取 bg，None 原样传下去。
     default_colors().map(|c| c.bg)
 }
 
+// #181818 是探测失败时假定的终端底色，不是输入框或历史消息最终画出来的颜色。
 pub(crate) const FALLBACK_TERMINAL_BG: (u8, u8, u8) = (0x18, 0x18, 0x18);
 
-/// Returns the detected terminal background, or #181818 if unavailable.
+/// 优先返回探测到的终端背景色；探测不到才使用 #181818，因此这里直接返回 RGB 元组。
+/// 保留原来的 `default_bg()` 不变：其他界面仍可以用 `None` 区分终端没有返回背景色的情况。
 pub(crate) fn default_bg_or_fallback() -> (u8, u8, u8) {
+    // unwrap_or 在 Some(rgb) 时取出里面的 rgb，在 None 时返回给定的常量。
+    // 仍用原来的探测和缓存，这里只决定拿不到背景色时用什么，不另做一次探测。
     default_bg().unwrap_or(FALLBACK_TERMINAL_BG)
 }
 
