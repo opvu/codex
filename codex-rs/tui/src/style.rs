@@ -12,6 +12,9 @@ use crate::terminal_palette::default_bg;
 use crate::terminal_palette::default_bg_or_fallback;
 use crate::terminal_palette::default_fg;
 use crate::terminal_palette::effective_stdout_color_level;
+// 只有旧回退函数用到这个导入，因此导入和函数一样只在测试构建里启用。
+#[cfg(test)]
+use crate::terminal_palette::indexed_color;
 use crate::terminal_palette::rgb_color;
 use crate::terminal_palette::stdout_color_level;
 use ratatui::style::Color;
@@ -112,17 +115,22 @@ pub(crate) fn history_prompt_style() -> Style {
 
 // These grays are exact entries in the xterm extended palette and have 8.4:1 contrast.
 // On terminals with only theme-defined colors, use the terminal's own foreground and background.
-// fn history_prompt_fallback(level: StdoutColorLevel) -> Style {
-//     match level {
-//         StdoutColorLevel::TrueColor => Style::default()
-//             .fg(rgb_color((238, 238, 238)))
-//             .bg(rgb_color((68, 68, 68))),
-//         StdoutColorLevel::Ansi256 => Style::default()
-//             .fg(indexed_color(/*index*/ 255))
-//             .bg(indexed_color(/*index*/ 238)),
-//         StdoutColorLevel::Ansi16 | StdoutColorLevel::Unknown => Style::default(),
-//     }
-// }
+// 保留上游的旧实现供原对比度测试使用。测试构建以外不编译它，运行时也不会走这个分支。
+// 真彩色和 ANSI 256 分别用 RGB 和固定调色板索引表示同一对颜色；其余色深不指定样式。
+#[cfg(test)]
+fn history_prompt_fallback(level: StdoutColorLevel) -> Style {
+    // level 表示终端的色深。rgb_color() 把元组包装成 RGB 色；indexed_color() 把色号包装成索引色。
+    // 本函数直接用 .fg() 和 .bg() 指定文字 #eeeeee、底色 #444444，不混色也不调用 best_color()。
+    match level {
+        StdoutColorLevel::TrueColor => Style::default()
+            .fg(rgb_color((238, 238, 238)))
+            .bg(rgb_color((68, 68, 68))),
+        StdoutColorLevel::Ansi256 => Style::default()
+            .fg(indexed_color(/*index*/ 255))
+            .bg(indexed_color(/*index*/ 238)),
+        StdoutColorLevel::Ansi16 | StdoutColorLevel::Unknown => Style::default(),
+    }
+}
 
 pub fn proposed_plan_style() -> Style {
     proposed_plan_style_for(default_bg())
@@ -381,6 +389,10 @@ mod tests {
 
     #[test]
     fn prompt_styles_use_fixed_background_when_probe_fails() {
+        // with_test_palette() 在当前测试线程内覆盖调色板，执行 || { ... } 闭包后恢复原值。
+        // None 模拟终端未返回调色板；这项覆盖也让 best_color() 使用真彩色，无需依赖真实终端。
+        // #181818 走深色分支，输入框和历史消息分别混成 #333333 和 #3c3c3c。
+        // assert_eq! 比较完整的 Style，所以也能发现不小心给文字设置前景色的回归。
         crate::terminal_palette::with_test_palette(None, || {
             assert_eq!(
                 user_message_style(),
@@ -395,6 +407,8 @@ mod tests {
 
     #[test]
     fn prompt_styles_preserve_detected_background() {
+        // 每组依次是模拟探测到的终端底色、预期的输入框填充色、预期的历史消息填充色。
+        // Some(DefaultColors { fg: None, bg }) 表示有底色、无前景色；用纯黑和纯白覆盖深浅分支。
         for (background, composer, history) in [
             ((0, 0, 0), (30, 30, 30), (40, 40, 40)),
             ((255, 255, 255), (244, 244, 244), (249, 249, 249)),

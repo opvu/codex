@@ -2476,14 +2476,23 @@ async fn new_session_selects_its_task_when_the_open_dock_receives_the_row() -> R
     assert!(app.agents_overview.workspace.is_open());
     assert!(!app.workspace_center_owns_input());
 
-    // Read receipts follow the visible conversation, including while the wide dock has focus.
+    // open_agents_overview() 打开并聚焦中心，但不更换当前会话。
+    // current_displayed_thread_id() 取当前会话 ID，它在会话被全屏中心遮住时仍然存在。
     app.open_agents_overview(&server);
     let displayed = app.current_displayed_thread_id().expect("new dock task");
-    for (width, visible) in [(100, Some(displayed)), (50, None)] {
-        let size = Size::new(width, /*height*/ 24);
-        tui.terminal.resize(size)?;
-        Box::pin(app.handle_tui_event(&mut tui, &mut server, TuiEvent::Resize(size))).await?;
-        assert_eq!(server.focused_conversation, visible);
+    for visible in [None, Some(displayed)] {
+        if visible.is_some() {
+            // 只切回会话输入焦点，不关闭工作区；因此宽屏下仍保留左栏。
+            app.focus_workspace_composer(&mut tui);
+        }
+        for width in [100, 50] {
+            let size = Size::new(width, /*height*/ 24);
+            tui.terminal.resize(size)?;
+            // 发送 Resize 事件走真实的重绘流程。focused_conversation 是已读逻辑使用的可见会话：
+            // 中心全屏时应是 None，回到会话时才应是 Some(当前会话 ID)。
+            Box::pin(app.handle_tui_event(&mut tui, &mut server, TuiEvent::Resize(size))).await?;
+            assert_eq!(server.focused_conversation, visible);
+        }
     }
     server.shutdown().await?;
     Ok(())

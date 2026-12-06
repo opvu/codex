@@ -1443,34 +1443,27 @@ async fn workspace_navigation_preserves_the_draft_and_reading_position() -> Resu
 
     let narrow = Size::new(50, 14);
     let mut screens = Vec::new();
-    let mut wide_styles = Vec::new();
+    // 每个用例包含场景名、终端的列数和行数（Size）、是否期望中心接管输入。
+    // 最后一轮只加宽终端，不重新切焦点，用来确认已经全屏的中心不会因宽度变化而变回分栏。
     for (label, size, center_focused) in [
         ("Wide Command Center", wide, true),
         ("Wide conversation", wide, false),
         ("Narrow conversation", narrow, false),
         ("Narrow Command Center", narrow, true),
-        ("Restored dock", wide, true),
+        ("Resized Command Center", wide, true),
     ] {
+        // resize() 调整测试终端的缓冲区尺寸；稍后用 Resize 事件同步 TUI 缓存的视口尺寸。
         tui.terminal.resize(size)?;
-        if center_focused && !app.workspace_center_owns_input() {
+        if center_focused != app.workspace_center_owns_input() {
+            // KeyEvent::new 构造带修饰键的 Ctrl+X；target.into() 把普通 a/c 转成无修饰键的按键。
+            // 逐个交给 handle_tui_event() 走真实输入路由：a 聚焦中心，c 返回输入框。
+            // boxed_future! 把较大的异步处理过程放到堆上，避免 Windows 测试线程栈不足。
             let prefix = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL);
-            for key in [prefix, KeyCode::Char('a').into()] {
+            let target = KeyCode::Char(if center_focused { 'a' } else { 'c' });
+            for key in [prefix, target.into()] {
                 let event = TuiEvent::Key(key);
                 crate::boxed_future!(app.handle_tui_event(&mut tui, &mut server, event)).await?;
             }
-        } else if !center_focused && app.workspace_center_owns_input() {
-            let click = crossterm::event::MouseEvent {
-                kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
-                column: wide.width - 1,
-                row: 0,
-                modifiers: KeyModifiers::NONE,
-            };
-            crate::boxed_future!(app.handle_tui_event(
-                &mut tui,
-                &mut server,
-                TuiEvent::Mouse(click)
-            ))
-            .await?;
         }
         if size == wide && !center_focused {
             title = "Investigate retry again";
@@ -1485,6 +1478,8 @@ async fn workspace_navigation_preserves_the_draft_and_reading_position() -> Resu
             .await;
         }
         tui.screen_size_for_event(&TuiEvent::Resize(size))?;
+        // with_test_default_colors() 仅在闭包执行期间使用固定的终端前景、背景和真彩色，
+        // 让 render_chat_widget_frame() 的结果不受运行测试的终端主题影响。
         crate::terminal_palette::with_test_default_colors(
             crate::terminal_probe::DefaultColors {
                 fg: (230, 230, 230),
@@ -1492,37 +1487,44 @@ async fn workspace_navigation_preserves_the_draft_and_reading_position() -> Resu
             },
             || app.render_chat_widget_frame(&mut tui, size),
         )?;
-        let buffer = tui.terminal.previous_buffer();
-        let screen = buffer_text(buffer);
+        // previous_buffer() 是上一帧实际绘制的单元格；buffer_text() 提取逐行文本供检查。
+        let screen = buffer_text(tui.terminal.previous_buffer());
         assert_eq!(app.workspace_center_owns_input(), center_focused, "{label}");
-        if size == wide && wide_styles.len() < 2 {
-            wide_styles.push([title, "All 1", "Keep this draft"].map(|text| {
-                let (row, prefix) = screen
-                    .lines()
-                    .enumerate()
-                    .find_map(|(row, line)| Some((row, line.split_once(text)?.0)))
-                    .expect("visible task, filter and draft");
-                buffer[(prefix.chars().count() as u16, row as u16)].style()
-            }));
+        let viewport = Rect::from(size);
+        // command_center 存的是画面里的中心矩形，conversation_area() 取实际分给会话的矩形；
+        // center_divider_area() 返回可被鼠标拖动的区域。全屏时后两项应是空矩形和 None。
+        // 失焦后草稿应恢复，中心只在有足够宽度停靠时仍有矩形。
+        if center_focused {
+            assert_eq!(
+                app.conversation_frame.command_center,
+                Some(viewport),
+                "{label}"
+            );
+            assert!(app.conversation_area(viewport).is_empty(), "{label}");
+            assert!(app.center_divider_area(viewport).is_none(), "{label}");
+            assert!(screen.contains(title), "{label}");
+        } else {
+            assert_eq!(
+                app.conversation_frame.command_center.is_some(),
+                size == wide,
+                "{label}"
+            );
         }
+        assert_eq!(
+            screen.contains("Keep this draft"),
+            !center_focused,
+            "{label}"
+        );
         if label == "Wide conversation" {
             let center_footer = screen.lines().last().unwrap().split_once('│').unwrap().0;
             insta::assert_snapshot!(center_footer.trim(), @"⌃x a focus Command Center");
         }
         if matches!(label, "Wide Command Center" | "Narrow Command Center") {
+            // 先归一化快照中随机器变化的内容，再记录两种宽度下的全屏画面。
             let screen = normalize_agent_center_snapshot(screen);
             screens.push(format!("{label}\n{screen}"));
         }
     }
-    let [center, conversation] = wide_styles.as_slice() else {
-        panic!("expected both wide focus states");
-    };
-    for (center_style, conversation_style) in center.iter().zip(conversation) {
-        assert_ne!(center_style, conversation_style);
-    }
-    assert_ne!(center[2].fg, conversation[2].fg);
-    assert_ne!(center[2].bg, conversation[2].bg);
-
     crate::boxed_future!(app.handle_tui_event(
         &mut tui,
         &mut server,
@@ -1562,8 +1564,8 @@ async fn workspace_navigation_preserves_the_draft_and_reading_position() -> Resu
         "Keep this draft"
     );
 
-    crate::boxed_future!(app.handle_event(&mut tui, &mut server, AppEvent::OpenAgentsOverview))
-        .await?;
+    // sidebar_mut().show(Chooser, Sidebar) 显示右侧选择器并让它拿到右侧焦点。
+    // 不再调用 OpenAgentsOverview，因为那会把左栏切成全屏，让下面的分隔线测试无处拖动。
     app.sidebar_mut().show(
         crate::app::sidebar::SidebarContent::Chooser,
         crate::app::sidebar::PaneFocus::Sidebar,
@@ -1660,6 +1662,9 @@ async fn workspace_navigation_preserves_the_draft_and_reading_position() -> Resu
         .expect("right divider");
     assert_eq!(preview.x, divider.x - 6);
 
+    // focus_center() 切换工作区焦点、让列表跟随当前选中项，但不打开会话。
+    // 接下来的 Enter 才会发出选中会话的事件，并在打开会话后归还焦点。
+    app.agents_overview.workspace.focus_center();
     crate::boxed_future!(app.handle_tui_event(
         &mut tui,
         &mut server,
@@ -1688,6 +1693,9 @@ async fn workspace_navigation_preserves_the_draft_and_reading_position() -> Resu
 
     app.open_agents_overview(&server);
     app.sidebar_mut().hide();
+    // focus_workspace_composer() 把输入焦点还给会话但不关闭工作区，左栏得以恢复停靠。
+    // side_frame() 处理尺寸并实际绘制一帧，让接下来的鼠标事件命中新的分隔线。
+    app.focus_workspace_composer(&mut tui);
     crate::app::test_support::side_frame(&mut app, &mut tui, three_panes)?;
     let resized = center.right() + 4;
     for event in [
@@ -1710,6 +1718,9 @@ async fn workspace_navigation_preserves_the_draft_and_reading_position() -> Resu
         crate::boxed_future!(app.handle_tui_event(&mut tui, &mut server, event)).await?;
     }
     assert_eq!(tui.link_hover.shape, crate::tui::PointerShape::Default);
+    // 先调用 focus_center()，这样 Esc 会路由给 Command Center，而不是会话输入框。
+    // 退出后检查原有草稿和阅读位置是否保留。
+    app.agents_overview.workspace.focus_center();
     crate::boxed_future!(app.handle_tui_event(
         &mut tui,
         &mut server,
