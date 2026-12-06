@@ -18,7 +18,12 @@ pub(super) struct PaneMotion {
 impl PaneMotion {
     /// Without a frame requester, snap to the target immediately.
     pub(super) fn advance(&mut self, open: bool, frames: Option<FrameRequester>) -> f64 {
-        let target = f64::from(open);
+        self.advance_to(f64::from(open), frames)
+    }
+
+    /// `target` 和返回值使用同一单位：右侧栏传入 0/1，工作区传入终端列数。
+    /// 改变目标时从上次画出的值重新开始；有 `frames` 才会按帧推进，否则立即到位。
+    pub(super) fn advance_to(&mut self, target: f64, frames: Option<FrameRequester>) -> f64 {
         if self.target != target {
             self.target = target;
             self.slide = Some((Instant::now(), self.fraction));
@@ -35,5 +40,10 @@ impl PaneMotion {
         self.slide = None;
         self.fraction = target;
         target
+    }
+
+    /// 当前值已经到达目标，后续不再需要本动画主动请求帧。
+    pub(super) fn is_settled(&self) -> bool {
+        self.slide.is_none()
     }
 }

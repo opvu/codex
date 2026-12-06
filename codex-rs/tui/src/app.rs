@@ -1517,6 +1517,8 @@ impl App {
             let frozen = self.chat_widget.is_external_writer_view();
             let visible = self.current_displayed_thread_id().filter(|&id| {
                 tui.is_terminal_focused()
+                    // 进入全屏中心时，会话即使在过渡帧里还露出一部分，也已不再接收输入或计为已读。
+                    && !self.workspace_center_owns_input()
                     && !self.conversation_frame.panel_covers_transcript()
                     && !self.conversation_area(screen_size.into()).is_empty()
                     && matches!(self.overlay, None | Some(Overlay::Transcript(_)))

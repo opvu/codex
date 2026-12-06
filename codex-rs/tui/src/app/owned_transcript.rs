@@ -309,23 +309,12 @@ impl App {
         }
         let viewport: Rect = screen_size.into();
         // workspace_center_owns_input() 返回布尔值：焦点在 Command Center，且没有覆盖层或聊天弹窗
-        // 接管输入时才返回 true。先在可变借用 workspace 之前取值，因为这个方法需要读取 self。
-        // 本帧复用这个值：true 时跳过停靠动画，并在没有其他交互阻挡时启用中心的底栏提示、停用会话提示。
+        // 接管输入时才返回 true。本帧用这个值切换底栏提示；输入焦点不等待滑动结束。
         let center_focused = self.workspace_center_owns_input();
-        let workspace = &mut self.agents_overview.workspace;
-        // PaneMotion::advance(open, frames) 推进侧栏动画，返回 0（关闭）到 1（展开）的宽度比例。
-        // is_open() 只表示工作区没关，不表示焦点在左栏。then(|| frames.clone()) 只在允许滑动
-        // 时返回帧请求器，让动画自行请求后续重绘。全屏时传 None，让进度直接到 1，首帧就绘制中心。
-        // 回到会话继续复用已有停靠状态和宽度，不需要另存一份全屏前的状态。
-        let fraction = workspace.motion.advance(
-            workspace.is_open(),
-            (self.local_settings.tui.animations && viewport.width >= 86 && !center_focused)
-                .then(|| frames.clone()),
-        );
-        workspace.fraction = Some(fraction);
-        // workspace_areas() 用 None 表示不显示对应面板；available 为 None 时，会话获得空 Rect，
-        // and_then() 也不会再给会话右侧布局子面板。外部调用者已分配区域时，不在这里重复分栏。
-        let (center, available) = if caller_inset.is_none() && fraction > 0.0 {
+        // advance_workspace_layout() 先计算本帧滑动的位置，workspace_areas() 再为两个面板分配矩形。
+        // available 是会话及其右侧栏的总可用区域；None 时不显示它们。外部调用者已分区时不重复分栏。
+        let (center, available) = if caller_inset.is_none() {
+            self.advance_workspace_layout(viewport, &frames);
             self.workspace_areas(viewport)
         } else {
             (None, Some(viewport))
@@ -814,6 +803,9 @@ impl App {
                         highlight_center,
                     );
                 }
+            } else if center_focused {
+                // 展开首帧还没有中心矩形，但输入已经移交；不要留下会话光标。
+                frame.cursor_position = None;
             }
             self.paint_centered_dialog(frame);
             if virtual_pet

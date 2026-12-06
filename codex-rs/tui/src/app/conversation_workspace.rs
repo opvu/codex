@@ -24,8 +24,6 @@ use crossterm::event::KeyModifiers;
 use crossterm::event::MouseButton;
 use crossterm::event::MouseEvent;
 use crossterm::event::MouseEventKind;
-use ratatui::layout::Constraint;
-use ratatui::layout::Layout;
 use ratatui::layout::Rect;
 
 pub(super) fn dispatch_docked_key(
@@ -59,8 +57,9 @@ pub(super) struct Workspace {
     pub(super) view: Option<AgentsOverviewView>,
     /// None while the dock is closed.
     focus: Option<Pane>,
-    pub(super) motion: super::pane_motion::PaneMotion,
-    pub(super) fraction: Option<f64>,
+    motion: super::pane_motion::PaneMotion,
+    painted_width: u16,
+    viewport_width: Option<u16>,
     pub(super) width: Option<u16>,
 }
 
@@ -104,13 +103,13 @@ impl App {
     pub(super) fn center_divider_area(&self, viewport: Rect) -> Option<Rect> {
         let workspace = &self.agents_overview.workspace;
         // focus 为 Some(Conversation) 表示中心已打开但光标焦点在会话；None 表示中心关闭。
-        // 有覆盖层、聊天视图中的弹窗、宽度不足，或动画进度未到 1 时，都不允许拖动。
+        // 有覆盖层、聊天视图中的弹窗、宽度不足，或动画还没到目标时，都不允许拖动。
         // 先查焦点，可避免中心已切到全屏、下一帧尚未画出时仍命中旧分隔线。
         if workspace.focus != Some(Pane::Conversation)
             || self.overlay.is_some()
             || self.chat_widget.has_active_view()
             || viewport.width < MIN_SPLIT_WIDTH
-            || workspace.fraction != Some(1.0)
+            || !workspace.motion.is_settled()
         {
             return None;
         }
@@ -120,7 +119,9 @@ impl App {
         // right() 取矩形右边界，saturating_add() 防止加法溢出。确认留得下分隔线，且布局与画面一致。
         // 布尔值的 then(|| ...) 只在条件成立时构造分隔线矩形；已捕获的拖动允许布局暂时领先画面。
         (center.right().saturating_add(GUTTER_WIDTH) <= viewport.right()
-            && (self.divider_drag.is_some() || self.workspace_areas(viewport).0 == Some(center)))
+            && (self.divider_drag.is_some()
+                || (center.width == self.workspace_target_width(viewport)
+                    && self.workspace_areas(viewport).0 == Some(center))))
         .then(|| Rect::new(center.right(), center.y, GUTTER_WIDTH, center.height))
     }
 
@@ -132,52 +133,76 @@ impl App {
     }
 
     pub(super) fn workspace_chat_area(&self, viewport: Rect) -> Rect {
-        if self.agents_overview.workspace.is_open()
-            || self
-                .agents_overview
-                .workspace
-                .fraction
-                .is_some_and(|fraction| fraction > 0.0)
-        {
-            self.workspace_areas(viewport).1.unwrap_or_default()
-        } else {
-            viewport
+        self.workspace_areas(viewport).1.unwrap_or_default()
+    }
+
+    fn workspace_target_width(&self, viewport: Rect) -> u16 {
+        // 返回动画终点的列数，而不是本帧已经画出的列数。聚焦优先于分栏门槛。
+        if self.workspace_center_owns_input() {
+            return viewport.width;
         }
+        if !self.agents_overview.workspace.is_open() || viewport.width < MIN_SPLIT_WIDTH {
+            return 0;
+        }
+        // 失焦后按原门槛停靠。依次取拖动预览、保存的宽度、36 列默认值；center_width()
+        // 限制最终宽度，为分隔线和会话留足空间。动画不会改写 workspace.width。
+        let preferred = self
+            .divider_drag
+            .and_then(|drag| drag.center_preview(viewport))
+            .or(self.agents_overview.workspace.width)
+            .unwrap_or(CENTER_WIDTH);
+        center_width(i32::from(preferred), viewport.width)
+    }
+
+    pub(super) fn advance_workspace_layout(
+        &mut self,
+        viewport: Rect,
+        frames: &crate::tui::FrameRequester,
+    ) {
+        let target = self.workspace_target_width(viewport);
+        let workspace = &mut self.agents_overview.workspace;
+        // replace() 返回上次的终端宽度。终端调整、拖动和弹窗需要立刻应用新布局；
+        // 其他切换向新目标滑动，由 PaneMotion 自行调度下一帧。
+        let resized = workspace
+            .viewport_width
+            .replace(viewport.width)
+            .is_some_and(|old| old != viewport.width);
+        let animate = self.local_settings.tui.animations
+            && !resized
+            && self.divider_drag.is_none()
+            && self.overlay.is_none()
+            && !self.chat_widget.has_active_view();
+        workspace.painted_width = workspace
+            .motion
+            .advance_to(f64::from(target), animate.then(|| frames.clone()))
+            .round() as u16;
     }
 
     pub(super) fn workspace_areas(&self, viewport: Rect) -> (Option<Rect>, Option<Rect>) {
-        // 返回值分别是 Command Center 和会话的绘制区域。先看输入焦点：
-        // 聚焦时把整个视口交给 Command Center，不给会话分配区域，也不修改保存的侧栏宽度。
-        if self.workspace_center_owns_input() {
-            (Some(viewport), None)
-        } else if viewport.width >= MIN_SPLIT_WIDTH {
-            // 失焦后仍按原宽度门槛停靠（36 列左栏 + 2 列分隔间距 + 48 列会话）。
-            // and_then() 在有拖动时调用 center_preview()，仅当前视口的左栏有效预览才返回 Some。
-            // or() 在没有预览宽度时取上次保存的宽度，unwrap_or() 再兜底为默认的 36 列。
-            let preferred = self
-                .divider_drag
-                .and_then(|drag| drag.center_preview(viewport))
-                .or(self.agents_overview.workspace.width)
-                .unwrap_or(CENTER_WIDTH);
-            // center_width() 把左栏限制在可用宽度内，为分隔线和会话留空间。
-            let width = center_width(i32::from(preferred), viewport.width);
-            // Layout::horizontal().areas() 将视口切成左栏、分隔间距、会话三个 Rect。
-            // Length 指定列数，Min 保证会话最小宽度；左栏用动画进度缩放后四舍五入到整列。
-            // `_` 是不需要单独返回的分隔区，它的大小仍会占用布局空间。
-            let [center, _, conversation] = Layout::horizontal([
-                Constraint::Length(
-                    (f64::from(width) * self.agents_overview.workspace.fraction.unwrap_or(1.0))
-                        .round() as u16,
-                ),
-                Constraint::Length(GUTTER_WIDTH),
-                Constraint::Min(MIN_CHAT_WIDTH),
-            ])
-            .areas(viewport);
-            (Some(center), Some(conversation))
+        let workspace = &self.agents_overview.workspace;
+        // 鼠标和渲染共用上次推进后实际画出的列数。视口已变但还没画时，直接用新尺寸的终点。
+        let width = if workspace.viewport_width == Some(viewport.width) {
+            workspace.painted_width
         } else {
-            // 窄屏放不下两栏，焦点回到会话时只显示会话。
-            (None, Some(viewport))
+            self.workspace_target_width(viewport)
+        };
+        if width == 0 {
+            return (None, Some(viewport));
         }
+        if width == viewport.width {
+            return (Some(viewport), None);
+        }
+        // 滑动时会话可以暂时小于最小停靠宽度；两边都可见时才留间距，至少给会话保留一列。
+        let remaining = viewport.width - width;
+        let gap = GUTTER_WIDTH.min(remaining - 1);
+        let center = Rect { width, ..viewport };
+        let conversation = Rect::new(
+            center.right() + gap,
+            viewport.y,
+            remaining - gap,
+            viewport.height,
+        );
+        (Some(center), Some(conversation))
     }
 
     pub(super) fn focus_workspace_composer(&mut self, tui: &mut Tui) {
@@ -296,7 +321,8 @@ impl App {
     }
 
     pub(super) fn handle_workspace_mouse(&mut self, tui: &mut Tui, mouse: MouseEvent) -> bool {
-        if !self.agents_overview.workspace.is_open()
+        if (!self.agents_overview.workspace.is_open()
+            && self.conversation_frame.command_center.is_none())
             || self.overlay.is_some()
             || self.chat_widget.has_active_view()
         {
@@ -313,6 +339,10 @@ impl App {
         let point = (mouse.column, mouse.row).into();
         let pressed = matches!(mouse.kind, MouseEventKind::Down(_));
         if center.is_some_and(|rect| rect.contains(point)) {
+            // 关闭后的剩余画面只用于过渡，不再响应点击，也不能让事件穿透到会话。
+            if !self.agents_overview.workspace.is_open() {
+                return true;
+            }
             if pressed {
                 self.agents_overview.workspace.focus_center();
                 self.cancel_pending_key_chord();
@@ -337,7 +367,7 @@ impl App {
         // is_some_and() 在有会话矩形时用 contains(point) 做命中检测，没有矩形时返回 false。
         // 取反后，命中会话返回 false，表示本处理器没有消费事件，交给会话继续处理；
         // 命中分隔间隙或没有可见会话时返回 true，避免点击穿透到隐藏的会话。
-        !conversation.is_some_and(|rect| rect.contains(point))
+        center_was_focused || !conversation.is_some_and(|rect| rect.contains(point))
     }
 
     pub(super) fn paint_command_center(
